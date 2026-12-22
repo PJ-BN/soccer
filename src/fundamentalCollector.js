@@ -5,104 +5,100 @@ import chalk from 'chalk';
 
 export class FundamentalCollector {
   constructor() {
-    this.apiKey = process.env.FOOTBALL_API_KEY;
-    this.baseUrl = 'https://v3.football.api-sports.io';
+    this.apiKey = process.env.FOOTBALL_DATA_API_KEY;
+    this.baseUrl = 'https://api.football-data.org/v4';
     this.dataDir = path.join(process.cwd(), 'data');
-    
+
     if (!fs.existsSync(this.dataDir)) {
       fs.mkdirSync(this.dataDir);
     }
 
-    // Top 5 European Leagues
-    this.targetLeagues = {
-      39: 'Premier League',
-      140: 'La Liga',
-      78: 'Bundesliga',
-      135: 'Serie A',
-      2: 'UEFA Champions League'
+    // football-data.org competition codes for the top 5 European competitions.
+    this.competitions = {
+      PL: 'Premier League',
+      PD: 'La Liga',
+      BL1: 'Bundesliga',
+      SA: 'Serie A',
+      CL: 'UEFA Champions League'
     };
-    
-    // Determine current season (Assuming 2026 for now, can be made dynamic)
-    this.currentSeason = 2026;
   }
 
-  getCacheFilename() {
-    const today = new Date().toISOString().split('T')[0];
-    return path.join(this.dataDir, `fundamental_data_${today}.json`);
+  async apiGet(endpoint) {
+    const response = await axios.get(`${this.baseUrl}${endpoint}`, {
+      headers: { 'X-Auth-Token': this.apiKey }
+    });
+
+    // Free tier: 10 requests/minute. Proactively pause when we're about to run out,
+    // per football-data.org's own guidance, instead of hitting a 429.
+    const remaining = parseInt(response.headers['x-requests-available-minute'], 10);
+    if (!Number.isNaN(remaining) && remaining <= 1) {
+      const resetSeconds = parseInt(response.headers['x-requestcounter-reset'], 10) || 60;
+      console.log(chalk.gray(` -> Approaching football-data.org rate limit, pausing ${resetSeconds}s...`));
+      await new Promise(r => setTimeout(r, (resetSeconds + 1) * 1000));
+    }
+
+    return response.data;
   }
 
-  async fetchWithRetry(endpoint, retries = 3) {
+  async getStandings(code) {
     try {
-      const response = await axios.get(`${this.baseUrl}${endpoint}`, {
-        headers: {
-          'x-apisports-key': this.apiKey,
-          'Accept': 'application/json'
+      const data = await this.apiGet(`/competitions/${code}/standings`);
+      const table = data.standings?.find(s => s.type === 'TOTAL')?.table || [];
+      const byTeam = {};
+      table.forEach(row => {
+        byTeam[row.team.id] = {
+          position: row.position,
+          played: row.playedGames,
+          record: `${row.won}W-${row.draw}D-${row.lost}L`,
+          points: row.points,
+          goalsForAvg: row.playedGames ? parseFloat((row.goalsFor / row.playedGames).toFixed(2)) : null,
+          goalsAgainstAvg: row.playedGames ? parseFloat((row.goalsAgainst / row.playedGames).toFixed(2)) : null,
+          goalDifference: row.goalDifference
+        };
+      });
+      return byTeam;
+    } catch (error) {
+      console.log(chalk.yellow(`[DataCollector] Could not fetch standings for ${code}: ${error.message}`));
+      return {};
+    }
+  }
+
+  async getMatches(code, dateFrom, dateTo) {
+    try {
+      const data = await this.apiGet(`/competitions/${code}/matches?dateFrom=${dateFrom}&dateTo=${dateTo}&status=SCHEDULED,TIMED`);
+      return data.matches || [];
+    } catch (error) {
+      console.log(chalk.yellow(`[DataCollector] Could not fetch matches for ${code}: ${error.message}`));
+      return [];
+    }
+  }
+
+  async getDailyData(hours) {
+    const now = new Date();
+    const end = new Date(now.getTime() + hours * 60 * 60 * 1000);
+    const dateFrom = now.toISOString().split('T')[0];
+    const dateTo = end.toISOString().split('T')[0];
+
+    console.log(chalk.yellow(`[DataCollector] Pulling fixtures & standings for ${dateFrom} to ${dateTo}...`));
+
+    const allFixtures = [];
+    const standingsByCompetition = {};
+
+    for (const [code, name] of Object.entries(this.competitions)) {
+      console.log(chalk.gray(` -> Fetching ${name} matches + standings...`));
+      const matches = await this.getMatches(code, dateFrom, dateTo);
+      standingsByCompetition[code] = await this.getStandings(code);
+
+      matches.forEach(m => {
+        const kickoff = new Date(m.utcDate);
+        if (kickoff >= now && kickoff <= end) {
+          allFixtures.push({ ...m, competitionCode: code, competitionName: name });
         }
       });
-      return response.data.response;
-    } catch (error) {
-      if (retries > 0) {
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        return this.fetchWithRetry(endpoint, retries - 1);
-      }
-      throw error;
-    }
-  }
-
-  async getDailyData() {
-    const cacheFile = this.getCacheFilename();
-
-    if (fs.existsSync(cacheFile)) {
-      console.log(chalk.blue(`[DataCollector] Loading highly-optimized fundamental data from local daily cache...`));
-      const rawData = fs.readFileSync(cacheFile, 'utf8');
-      return JSON.parse(rawData);
     }
 
-    console.log(chalk.yellow(`[DataCollector] No daily cache found. Initiating optimized batch API calls to API-Sports...`));
-    
-    const aggregatedData = {
-      timestamp: new Date().toISOString(),
-      fixtures: [],
-      standings: {},
-      injuries: {}
-    };
+    console.log(chalk.green(`[DataCollector] Found ${allFixtures.length} matches across target competitions.`));
 
-    const today = new Date();
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    
-    const dateStrings = [
-      today.toISOString().split('T')[0],
-      tomorrow.toISOString().split('T')[0]
-    ];
-
-    // 1. Fetch Fixtures for Target Leagues (Extremely optimized: 2 calls for next 48 hours)
-    for (const date of dateStrings) {
-      console.log(chalk.gray(` -> Fetching fixtures for ${date}...`));
-      const fixtures = await this.fetchWithRetry(`/fixtures?date=${date}`);
-      const relevantFixtures = fixtures.filter(f => this.targetLeagues[f.league.id]);
-      aggregatedData.fixtures.push(...relevantFixtures);
-    }
-
-    // 2. Fetch Standings/Form & Injuries per League (Batch calls: ~10 calls total)
-    for (const [leagueId, leagueName] of Object.entries(this.targetLeagues)) {
-      console.log(chalk.gray(` -> Fetching standings and injuries for ${leagueName}...`));
-      
-      // Standings (Contains Form: "WWLDW", Points, Goals For/Against)
-      if (leagueId !== '2') { // Skip UCL standings for simple league form
-        const standings = await this.fetchWithRetry(`/standings?league=${leagueId}&season=${this.currentSeason}`);
-        aggregatedData.standings[leagueId] = standings[0]?.league?.standings[0] || [];
-      }
-
-      // Injuries
-      const injuries = await this.fetchWithRetry(`/injuries?league=${leagueId}&season=${this.currentSeason}`);
-      aggregatedData.injuries[leagueId] = injuries;
-    }
-
-    // Save to Cache
-    fs.writeFileSync(cacheFile, JSON.stringify(aggregatedData, null, 2));
-    console.log(chalk.green(`[DataCollector] Successfully cached all fundamental data. Total API requests heavily minimized!`));
-
-    return aggregatedData;
+    return { fixtures: allFixtures, standingsByCompetition };
   }
 }

@@ -8,28 +8,32 @@
 
 export class ParlayEngine {
   /**
-   * Build 1xBet Accumulator slips from ranked candidate edges with strict Market Diversity
+   * Build Accumulator slips from AI predictions, one per target leg count.
+   * Only picks with confidence > 75% are ever eligible - if fewer than the
+   * target count qualify, the slip just ships with fewer legs (never padded
+   * with a sub-75% pick).
    */
-  buildParlays(aiPredictions) {
-    // Sort by AI confidence (highest first)
-    const sortedPredictions = aiPredictions.sort((a, b) => b.confidence - a.confidence);
+  buildParlays(aiPredictions, targetLegCounts = [5, 7, 9]) {
+    const qualifying = aiPredictions
+      .filter(p => p.confidence > 75)
+      .sort((a, b) => b.confidence - a.confidence);
 
-    const parlays = {
-      safeParlay: this.constructSlip(sortedPredictions, 3, '🟢 HIGH CONFIDENCE (3 LEGS)'),
-      valueParlay: this.constructSlip(sortedPredictions, 5, '🟡 VALUE CONFIDENCE (5 LEGS)'),
-      lotteryParlay: this.constructSlip(sortedPredictions, 7, '🔴 MAX SLATE (7 LEGS)')
-    };
-
-    return parlays;
+    return targetLegCounts.map(count => this.constructSlip(qualifying, count, this.nameForCount(count)));
   }
 
-  constructSlip(predictions, targetLegCount, name) {
+  nameForCount(count) {
+    if (count <= 5) return `🟢 HIGH CONFIDENCE (${count} LEGS)`;
+    if (count <= 9) return `🟡 VALUE CONFIDENCE (${count} LEGS)`;
+    return `🔵 WEEKLY SLATE (${count} LEGS)`;
+  }
+
+  constructSlip(qualifyingPredictions, targetLegCount, name) {
     const selectedLegs = [];
     const seenGames = new Set();
-    
-    for (const pred of predictions) {
+
+    for (const pred of qualifyingPredictions) {
       if (seenGames.has(pred.gameId)) continue;
-      
+
       selectedLegs.push(pred);
       seenGames.add(pred.gameId);
 
@@ -44,9 +48,10 @@ export class ParlayEngine {
 
     const slip = {
       name,
-      description: 'Built purely on AI fundamental tactical and form analysis.',
-      status: selectedLegs.length === targetLegCount ? 'Ready' : 'Insufficient Matches',
+      description: 'Built purely on AI fundamental tactical and form analysis (75%+ confidence only).',
+      status: selectedLegs.length > 0 ? 'Ready' : 'Insufficient Matches',
       legCount: selectedLegs.length,
+      targetLegCount,
       legs: selectedLegs,
       marketDecimalOdds: 'TBD',
       recommendedStake: '1.00u ($10)',
