@@ -13,69 +13,77 @@ export class SoccerModel {
     return (Math.pow(Math.E, -lambda) * Math.pow(lambda, k)) / fact;
   }
 
-  // Reverse-engineers the bookmaker's sharp probabilities to find True xG
+  /** Expected goals that best reproduce a bookmaker's margin-free prices. Coarse search, then fine. */
   solveImpliedXG(trueProbs) {
-    let bestLambdaH = 1.2;
-    let bestLambdaA = 1.0;
-    let minError = Infinity;
-
-    // Grid search for best lambdas
-    for (let lh = 0.5; lh <= 3.5; lh += 0.05) {
-      for (let la = 0.3; la <= 3.5; la += 0.05) {
-        const matrix = this.buildProbabilityMatrix(lh, la);
-        
-        let err = 0;
-        
-        if (trueProbs.h2h) {
-          const { home, draw, away } = this.calculate1X2(matrix);
-          err += Math.pow(home - trueProbs.h2h.home, 2);
-          err += Math.pow(draw - trueProbs.h2h.draw, 2);
-          err += Math.pow(away - trueProbs.h2h.away, 2);
-        }
-
-        if (trueProbs.totals) {
-          const { over, under } = this.calculateTotals(matrix, 2.5);
-          err += Math.pow(over - trueProbs.totals.over, 2);
-          err += Math.pow(under - trueProbs.totals.under, 2);
-        }
-
-        if (err < minError) {
-          minError = err;
-          bestLambdaH = lh;
-          bestLambdaA = la;
+    const error = (lh, la) => {
+      const matrix = this.buildProbabilityMatrix(lh, la);
+      let err = 0;
+      if (trueProbs.h2h) {
+        const p = this.calculate1X2(matrix);
+        err += (p.home - trueProbs.h2h.home) ** 2 + (p.draw - trueProbs.h2h.draw) ** 2 + (p.away - trueProbs.h2h.away) ** 2;
+      }
+      if (trueProbs.totals) {
+        const p = this.calculateTotals(matrix, trueProbs.totals.point);
+        err += 2 * (p.over - trueProbs.totals.over) ** 2;
+      }
+      return err;
+    };
+    let best = { h: 1.2, a: 1.0, err: Infinity };
+    const search = (h0, h1, a0, a1, step) => {
+      for (let h = h0; h <= h1 + 1e-9; h += step) {
+        for (let a = a0; a <= a1 + 1e-9; a += step) {
+          const err = error(h, a);
+          if (err < best.err) best = { h, a, err };
         }
       }
-    }
-
-    return { lambdaH: bestLambdaH, lambdaA: bestLambdaA, mse: minError };
+    };
+    search(0.2, 4.5, 0.2, 4.5, 0.1);
+    const { h, a } = best;
+    search(Math.max(0.1, h - 0.1), h + 0.1, Math.max(0.1, a - 0.1), a + 0.1, 0.01);
+    return { lambdaH: best.h, lambdaA: best.a, mse: best.err };
   }
 
-  evaluateMatch(game) {
-    if (!game.pinnacleTrueProbs) return null;
-
-    // 1. Solve for Implied xG using Pinnacle's sharp lines
-    const { lambdaH, lambdaA } = this.solveImpliedXG(game.pinnacleTrueProbs);
-
-    // 2. Build the Bivariate Poisson matrix
-    const matrix = this.buildProbabilityMatrix(lambdaH, lambdaA);
-
-    // 3. Extract final probabilities
-    const h2hProbs = this.calculate1X2(matrix);
-    const totalProbs = this.calculateTotals(matrix, 2.5);
-    
-    let spreadProbs = null;
-    if (game.targetOdds && game.targetOdds.spreads) {
-      spreadProbs = this.calculateHandicap(matrix, game.targetOdds.spreads.point);
+  /**
+   * Expected goals for one match from earlier results in the same competition.
+   * `results` are football-data.org matches; only finished ones before `kickoff` count.
+   * Returns null when there is too little data to say anything.
+   */
+  lambdasFromResults(results, homeId, awayId, kickoff, minGames = 5) {
+    const SHRINK = 6; // games of league-average form mixed in, so early-season extremes are damped
+    const teams = {};
+    const team = (id) => (teams[id] ??= { n: 0, scored: 0, conceded: 0 });
+    let n = 0, homeGoals = 0, awayGoals = 0;
+    for (const m of results) {
+      const h = m.score?.fullTime?.home, a = m.score?.fullTime?.away;
+      if (h == null || a == null || m.utcDate >= kickoff) continue;
+      const H = team(m.homeTeam.id), A = team(m.awayTeam.id);
+      H.n++; H.scored += h; H.conceded += a;
+      A.n++; A.scored += a; A.conceded += h;
+      n++; homeGoals += h; awayGoals += a;
     }
+    const H = team(homeId), A = team(awayId);
+    if (n < 40 || H.n < minGames || A.n < minGames) return null;
 
+    const avg = (homeGoals + awayGoals) / n / 2;
+    const strength = (goals, games) => (goals + SHRINK * avg) / (games + SHRINK) / avg;
     return {
-      expectedGoals: { home: parseFloat(lambdaH.toFixed(2)), away: parseFloat(lambdaA.toFixed(2)) },
-      probabilities: {
-        h2h: h2hProbs,
-        totals: totalProbs,
-        spreads: spreadProbs
-      },
-      matrix
+      home: (homeGoals / n) * strength(H.scored, H.n) * strength(A.conceded, A.n),
+      away: (awayGoals / n) * strength(A.scored, A.n) * strength(H.conceded, H.n)
+    };
+  }
+
+  /** Probabilities for every market from expected goals. */
+  evaluate(lambdas, targetOdds = null) {
+    const matrix = this.buildProbabilityMatrix(lambdas.home, lambdas.away);
+    let top = { p: -1 };
+    matrix.forEach((row, i) => row.forEach((p, j) => { if (p > top.p) top = { p, score: `${i}-${j}` }; }));
+    return {
+      h2h: this.calculate1X2(matrix),
+      totals: this.calculateTotals(matrix, 2.5),
+      // the exact lines the bookmaker offers
+      line: targetOdds?.totals ? this.calculateTotals(matrix, targetOdds.totals.point) : null,
+      spreads: targetOdds?.spreads ? this.calculateHandicap(matrix, targetOdds.spreads.point) : null,
+      scoreline: top.score
     };
   }
 
@@ -115,30 +123,29 @@ export class SoccerModel {
   }
 
   calculateTotals(matrix, line) {
-    let over = 0, under = 0;
-    for (let i = 0; i < matrix.length; i++) {
-      for (let j = 0; j < matrix[i].length; j++) {
-        if ((i + j) > line) over += matrix[i][j];
-        else under += matrix[i][j];
-      }
-    }
-    const total = over + under;
-    return { over: over/total, under: under/total };
+    const over = this.lineProb(matrix, (h, a) => h + a, line);
+    return { over, under: 1 - over };
   }
 
   calculateHandicap(matrix, homePoint) {
-    let home = 0, away = 0;
-    for (let i = 0; i < matrix.length; i++) {
-      for (let j = 0; j < matrix[i].length; j++) {
-        // Apply the point spread to home goals
-        const adjustedHome = i + homePoint;
-        if (adjustedHome > j) home += matrix[i][j];
-        else if (adjustedHome < j) away += matrix[i][j];
-        // If adjustedHome === j, it is a push and excluded from Win/Loss ratio
+    const home = this.lineProb(matrix, (h, a) => h - a, -homePoint);
+    return { home, away: 1 - home };
+  }
+
+  /**
+   * Fair price (as a probability) that value(h, a) beats a line. Whole lines refund ties;
+   * quarter lines such as 2.75 are half a bet on 2.5 and half on 3.
+   */
+  lineProb(matrix, value, line) {
+    const parts = Number.isInteger(line * 2) ? [line] : [line - 0.25, line + 0.25];
+    let win = 0, lose = 0;
+    matrix.forEach((row, h) => row.forEach((p, a) => {
+      for (const part of parts) {
+        const v = value(h, a);
+        if (v > part) win += p;
+        else if (v < part) lose += p;
       }
-    }
-    const total = home + away;
-    if (total === 0) return { home: 0, away: 0 };
-    return { home: home/total, away: away/total };
+    }));
+    return win / (win + lose);
   }
 }

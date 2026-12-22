@@ -1,6 +1,10 @@
 import fs from 'fs';
 import path from 'path';
 
+// Team news comes from the web, so everything is escaped before it reaches the page.
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const pct = (n, d = 0) => `${(n * 100).toFixed(d)}%`;
+
 export class HtmlReporter {
   constructor() {
     this.outputPath = path.join(process.cwd(), 'soccer_dashboard.html');
@@ -55,8 +59,8 @@ export class HtmlReporter {
   <div class="max-w-7xl mx-auto">
     <header class="mb-10 flex flex-col md:flex-row justify-between md:items-end border-b border-gray-800 pb-4">
       <div>
-        <h1 class="text-4xl font-extrabold tracking-tight text-white">⚽ AI Football Analyst Agent</h1>
-        <p class="text-gray-400 mt-2">Fundamental Tactical Analysis • Injuries • Form • Predictions</p>
+        <h1 class="text-4xl font-extrabold tracking-tight text-white">⚽ Soccer Value Finder</h1>
+        <p class="text-gray-400 mt-2">Goals model + Pinnacle prices, team news reviewed by Claude Opus 5.6</p>
       </div>
       <div class="text-sm font-semibold text-gray-500 mt-4 md:mt-0">
         Generated: ${new Date().toLocaleString()}
@@ -67,12 +71,12 @@ export class HtmlReporter {
       <span class="text-2xl mr-2">🎟️</span> Recommended Accumulators
     </h2>
     <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-12">
-      ${slipsHTML}
+      ${slipsHTML || '<p class="text-gray-400">Needs at least two value bets. None to build this run.</p>'}
     </div>
 
     <h2 class="text-2xl font-bold mb-6 flex items-center text-white">
-      <span class="text-2xl mr-2">🔥</span> Top AI Predictions
-      <span class="ml-4 text-sm font-normal text-gray-500 bg-gray-800 px-3 py-1 rounded-full border border-gray-700">Confidence &gt; 75% only · Click row for tactical details</span>
+      <span class="text-2xl mr-2">🔥</span> Value Bets
+      <span class="ml-4 text-sm font-normal text-gray-500 bg-gray-800 px-3 py-1 rounded-full border border-gray-700">1xBet price beats our probability · Click a row for team news</span>
     </h2>
     <div class="bg-gray-800 shadow-xl rounded-lg border border-gray-700 overflow-hidden">
       <table class="min-w-full w-full">
@@ -80,10 +84,12 @@ export class HtmlReporter {
           <tr class="bg-gray-900 text-gray-400 uppercase text-xs tracking-wider leading-normal">
             <th class="py-4 px-6 text-left">#</th>
             <th class="py-4 px-6 text-left">Matchup</th>
-            <th class="py-4 px-6 text-center">AI Selection</th>
-            <th class="py-4 px-6 text-center">Confidence</th>
-            <th class="py-4 px-6 text-center">Pred. Score</th>
-            <th class="py-4 px-6 text-left">Tactical Rationale</th>
+            <th class="py-4 px-6 text-center">Selection</th>
+            <th class="py-4 px-6 text-center">Our chance</th>
+            <th class="py-4 px-6 text-center">1xBet price</th>
+            <th class="py-4 px-6 text-center">Edge</th>
+            <th class="py-4 px-6 text-center">Stake</th>
+            <th class="py-4 px-6 text-left">Team news</th>
           </tr>
         </thead>
         <tbody class="text-sm font-light">
@@ -93,8 +99,8 @@ export class HtmlReporter {
     </div>
 
     <h2 class="text-2xl font-bold mb-6 mt-12 flex items-center text-white">
-      <span class="text-2xl mr-2">📋</span> All Games Analyzed
-      <span class="ml-4 text-sm font-normal text-gray-500 bg-gray-800 px-3 py-1 rounded-full border border-gray-700">Every bet, any confidence · Click row for tactical details</span>
+      <span class="text-2xl mr-2">📋</span> All Matches
+      <span class="ml-4 text-sm font-normal text-gray-500 bg-gray-800 px-3 py-1 rounded-full border border-gray-700">Most likely outcome, not a bet · Click a row for team news</span>
     </h2>
     <div class="bg-gray-800 shadow-xl rounded-lg border border-gray-700 overflow-hidden">
       <table class="min-w-full w-full">
@@ -102,10 +108,12 @@ export class HtmlReporter {
           <tr class="bg-gray-900 text-gray-400 uppercase text-xs tracking-wider leading-normal">
             <th class="py-4 px-6 text-left">#</th>
             <th class="py-4 px-6 text-left">Matchup</th>
-            <th class="py-4 px-6 text-center">AI Selection</th>
-            <th class="py-4 px-6 text-center">Confidence</th>
-            <th class="py-4 px-6 text-center">Pred. Score</th>
-            <th class="py-4 px-6 text-left">Tactical Rationale</th>
+            <th class="py-4 px-6 text-center">Selection</th>
+            <th class="py-4 px-6 text-center">Our chance</th>
+            <th class="py-4 px-6 text-center">1xBet price</th>
+            <th class="py-4 px-6 text-center">Edge</th>
+            <th class="py-4 px-6 text-center">Stake</th>
+            <th class="py-4 px-6 text-left">Team news</th>
           </tr>
         </thead>
         <tbody class="text-sm font-light">
@@ -133,11 +141,11 @@ export class HtmlReporter {
       <div class="p-8 bg-gray-800">
         <div class="flex flex-wrap items-center gap-4 mb-6 pb-6 border-b border-gray-700">
           <div class="bg-blue-900/50 border border-blue-700 text-blue-200 py-2 px-4 rounded-lg text-sm font-bold flex flex-col items-center">
-            <span class="text-[10px] uppercase tracking-wider text-blue-400 mb-1">AI Pick</span>
+            <span class="text-[10px] uppercase tracking-wider text-blue-400 mb-1">Selection</span>
             <span id="modalSelection" class="text-base">Selection</span>
           </div>
           <div class="bg-green-900/30 border border-green-800 text-green-400 py-2 px-4 rounded-lg text-sm font-bold flex flex-col items-center">
-            <span class="text-[10px] uppercase tracking-wider text-green-600 mb-1">Confidence</span>
+            <span class="text-[10px] uppercase tracking-wider text-green-600 mb-1">Our chance</span>
             <span id="modalConfidence" class="text-base">Conf%</span>
           </div>
           <div class="bg-gray-900 border border-gray-700 text-gray-300 py-2 px-4 rounded-lg text-sm font-bold flex flex-col items-center">
@@ -147,9 +155,9 @@ export class HtmlReporter {
         </div>
         <h4 class="text-xs font-bold text-blue-400 uppercase tracking-widest mb-3 flex items-center">
           <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
-          Tactical Rationale
+          Team news
         </h4>
-        <p id="modalRationale" class="text-gray-300 text-base leading-relaxed"></p>
+        <p id="modalRationale" class="whitespace-pre-line text-gray-300 text-base leading-relaxed"></p>
       </div>
       <div class="p-4 border-t border-gray-700 bg-gray-900 flex justify-end">
         <button onclick="closeModal()" class="bg-blue-600 hover:bg-blue-500 text-white font-bold py-2 px-6 rounded shadow-lg transition">Close</button>
@@ -162,7 +170,7 @@ export class HtmlReporter {
       document.getElementById('modalMatchup').innerText = row.getAttribute('data-matchup');
       document.getElementById('modalLeague').innerText = row.getAttribute('data-league');
       document.getElementById('modalSelection').innerText = row.getAttribute('data-selection');
-      document.getElementById('modalConfidence').innerText = row.getAttribute('data-confidence') + '%';
+      document.getElementById('modalConfidence').innerText = row.getAttribute('data-confidence');
       document.getElementById('modalScore').innerText = row.getAttribute('data-score');
       document.getElementById('modalRationale').innerText = row.getAttribute('data-rationale');
       
@@ -193,53 +201,44 @@ export class HtmlReporter {
   }
 
   renderEdgeRows(edges) {
+    if (edges.length === 0) return '<tr><td colspan="8" class="py-6 px-6 text-center text-gray-400">No value found this run, so no bets.</td></tr>';
     return edges.map((edge, idx) => {
-      const safeRationale = (edge.rationale || '').replace(/"/g, '&quot;');
-      const confColor = edge.confidence > 75 ? 'text-green-400' : 'text-gray-400';
+      const price = edge.decimalOdds ?? '–';
+      const ev = edge.ev == null ? '–' : `${edge.ev > 0 ? '+' : ''}${pct(edge.ev, 1)}`;
       return `
         <tr class="border-b border-gray-700 hover:bg-gray-700 cursor-pointer transition-colors duration-150"
             onclick="openModal(this)"
-            data-matchup="${edge.gameMatchup}"
-            data-league="${edge.league}"
-            data-selection="${edge.selection}"
-            data-confidence="${edge.confidence}"
-            data-score="${edge.scoreline}"
-            data-rationale="${safeRationale}">
-          <td class="py-4 px-6 text-left whitespace-nowrap"><span class="font-bold text-gray-400">${idx + 1}</span></td>
-          <td class="py-4 px-6 text-left text-gray-200 font-medium">${edge.gameMatchup} <span class="text-xs text-gray-500 ml-1">(${edge.league})</span></td>
-          <td class="py-4 px-6 text-center"><span class="bg-blue-900 text-blue-200 py-1 px-3 rounded-full text-xs font-bold shadow-sm">${edge.selection}</span></td>
-          <td class="py-4 px-6 text-center font-bold ${confColor}">${edge.confidence}%</td>
-          <td class="py-4 px-6 text-center font-semibold text-gray-300">${edge.scoreline}</td>
-          <td class="py-4 px-6 text-left text-xs text-gray-400 max-w-xs truncate" title="Click to view full rationale">
-            ${edge.rationale}
-          </td>
-        </tr>
-      `;
+            data-matchup="${esc(edge.gameMatchup)}"
+            data-league="${esc(edge.league)}"
+            data-selection="${esc(edge.selection)}"
+            data-confidence="${pct(edge.prob)}"
+            data-score="${esc(edge.scoreline)}"
+            data-rationale="${esc(edge.rationale)}">
+          <td class="py-4 px-6 font-bold text-gray-400">${idx + 1}</td>
+          <td class="py-4 px-6 text-gray-200 font-medium">${esc(edge.gameMatchup)} <span class="text-xs text-gray-500 ml-1">(${esc(edge.league)})</span></td>
+          <td class="py-4 px-6 text-center"><span class="bg-blue-900 text-blue-200 py-1 px-3 rounded-full text-xs font-bold whitespace-nowrap">${esc(edge.selection)}</span></td>
+          <td class="py-4 px-6 text-center font-bold text-gray-200">${pct(edge.prob)}</td>
+          <td class="py-4 px-6 text-center text-gray-300">${price}</td>
+          <td class="py-4 px-6 text-center font-semibold ${edge.ev >= 0.03 ? 'text-green-400' : 'text-gray-400'}">${ev}</td>
+          <td class="py-4 px-6 text-center text-gray-300">${edge.stakePct ? `${edge.stakePct.toFixed(2)}%` : '–'}</td>
+          <td class="py-4 px-6 text-xs text-gray-400 max-w-xs truncate">${esc(edge.rationale)}</td>
+        </tr>`;
     }).join('');
   }
 
   renderSlipCard(slip, borderColor, bgColor, textColor, innerBgColor) {
-    if (!slip || slip.status === 'Insufficient Matches' || slip.legs.length === 0) {
-      return `
-        <div class="slip-card border-t-4 ${borderColor} ${bgColor} shadow-xl rounded-xl p-6 border border-gray-700">
-          <h3 class="font-bold text-lg mb-2 ${textColor}">${slip?.name || 'Accumulator'}</h3>
-          <p class="text-gray-400 italic text-sm">Not enough valid mathematically +EV edges to safely construct this slip today.</p>
-        </div>
-      `;
-    }
-
     let legsList = '';
     slip.legs.forEach((leg, i) => {
       legsList += `
         <div class="py-3 border-b border-gray-700 last:border-0 flex justify-between items-center text-sm">
           <div>
             <span class="font-bold text-gray-500">${i + 1}.</span> 
-            <span class="font-bold text-blue-400">${leg.selection}</span>
-            <div class="text-xs text-gray-400 ml-4 mt-1">${leg.gameMatchup}</div>
+            <span class="font-bold text-blue-400">${esc(leg.selection)}</span>
+            <div class="text-xs text-gray-400 ml-4 mt-1">${esc(leg.gameMatchup)}</div>
           </div>
           <div class="text-right">
-            <div class="font-bold text-gray-200">@ ${leg.decimalOdds || 'TBD'}</div>
-            <div class="text-xs text-green-400 font-semibold mt-1">Conf: ${leg.confidence}%</div>
+            <div class="font-bold text-gray-200">@ ${leg.decimalOdds}</div>
+            <div class="text-xs text-green-400 font-semibold mt-1">Chance: ${pct(leg.prob)}</div>
           </div>
         </div>
       `;

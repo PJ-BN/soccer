@@ -1,22 +1,31 @@
 import { Command } from 'commander';
 import chalk from 'chalk';
-import dotenv from 'dotenv';
+import 'dotenv/config';
 import { FundamentalCollector } from './src/fundamentalCollector.js';
+import { DataCollector, ODDS_LEAGUES } from './src/dataCollector.js';
+import { SoccerModel } from './src/soccerModel.js';
 import { PredictiveAnalyst } from './src/predictiveAnalyst.js';
-import { ParlayEngine } from './src/parlayEngine.js';
+import { EdgeCalculator } from './src/edgeCalculator.js';
+import { ParlayEngine, stakeText } from './src/parlayEngine.js';
+import { CLVTracker } from './src/clvTracker.js';
+import { runBacktest } from './src/backtester.js';
 import { HtmlReporter } from './src/htmlReporter.js';
+import { findSameMatch } from './src/teamMatch.js';
 
-dotenv.config();
+const CONCURRENCY = 4;
+const MARKET_WEIGHT = 0.8; // Pinnacle's price is a stronger forecast than season results, so it leads the blend
 
 const program = new Command();
-
 program
   .name('euro-soccer-agent')
-  .description('AI Predictive Analyst for European Soccer')
-  .version('2.0.0')
-  .option('-t, --today', 'Analyze matches kicking off in the next 24 hours')
-  .option('-w, --week', 'Analyze matches kicking off in the next 7 days');
-
+  .description('Value finder for European soccer, reviewed by Claude')
+  .version('3.0.0')
+  .option('-t, --today', 'Analyze matches kicking off in the next 24 hours (default)')
+  .option('-w, --week', 'Analyze matches kicking off in the next 7 days')
+  .option('--no-ai', 'Show model numbers only: skips Claude and recommends no bets')
+  .option('--record', 'Grade logged bets and show results so far')
+  .option('--clv', 'Compare open bets with current prices')
+  .option('--backtest', "Replay this season's finished matches through the goals model");
 program.parse(process.argv);
 const options = program.opts();
 
@@ -25,98 +34,163 @@ if (options.today && options.week) {
   process.exit(1);
 }
 
-const mode = options.week ? 'week' : 'today';
-const windowHours = mode === 'week' ? 24 * 7 : 24;
-const legTargets = mode === 'week' ? [30] : [5, 7, 9];
+const pct = (n, digits = 0) => `${(n * 100).toFixed(digits)}%`;
+
+/** Run `fn` over items, at most `limit` at a time. */
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  }));
+  return results;
+}
+
+/** Expected goals from Pinnacle alone, and blended with season results. */
+function baseline(model, fixture, seasonMatches, game) {
+  const own = model.lambdasFromResults(seasonMatches, fixture.homeTeam.id, fixture.awayTeam.id, fixture.utcDate);
+  if (!game?.pinnacleTrueProbs?.h2h) return { market: null, base: own };
+  const { lambdaH, lambdaA } = model.solveImpliedXG(game.pinnacleTrueProbs);
+  const market = { home: lambdaH, away: lambdaA };
+  if (!own) return { market, base: market };
+  const blend = (side) => MARKET_WEIGHT * market[side] + (1 - MARKET_WEIGHT) * own[side];
+  return { market, base: { home: blend('home'), away: blend('away') } };
+}
 
 async function main() {
-  console.log(chalk.bold.green(`\n⚽ EUROPEAN SOCCER AI PREDICTIVE ANALYST`));
-  console.log(chalk.gray(`Mode: ${mode === 'week' ? 'Next 7 days' : 'Next 24 hours'} | Only showing picks with >75% confidence\n`));
+  const collector = new FundamentalCollector();
+  const tracker = new CLVTracker();
 
-  const dataCollector = new FundamentalCollector();
-  const analyst = new PredictiveAnalyst();
-  const parlayEngine = new ParlayEngine();
+  if (options.clv) return tracker.runCLVReport();
 
-  console.log(chalk.cyan(`\n[System] Pulling latest football fundamentals...`));
-  const data = await dataCollector.getDailyData(windowHours);
+  console.log(chalk.cyan('[System] Getting season results and fixtures...'));
+  const season = await collector.getSeason();
+  if (options.backtest) return runBacktest(season);
 
-  if (!data || data.fixtures.length === 0) {
-    console.log(chalk.yellow(`\nNo top league matches found in this window. Exiting.`));
+  tracker.grade(season);
+  if (options.record) return tracker.printRecord(season);
+
+  const hours = options.week ? 24 * 7 : 24;
+  const fixtures = collector.upcoming(season, hours);
+  if (fixtures.length === 0) {
+    console.log(chalk.yellow(`\nNo matches in the next ${options.week ? '7 days' : '24 hours'}.`));
     return;
   }
 
-  const allPredictions = [];
-
-  console.log(chalk.cyan(`\n[System] Commencing deep tactical AI analysis on ${data.fixtures.length} matches...`));
-
-  for (const fixture of data.fixtures) {
-    const pred = await analyst.analyzeMatch(fixture, data.standingsByCompetition);
-    if (pred) {
-      pred.gameId = fixture.id;
-      pred.gameMatchup = `${fixture.homeTeam.name} vs ${fixture.awayTeam.name}`;
-      pred.league = fixture.competitionName;
-      pred.decimalOdds = 'TBD';
-      pred.modelProb = `${pred.confidence}%`;
-      pred.edgePct = 'N/A';
-      pred.kellyRaw = '1.0';
-
-      allPredictions.push(pred);
-    }
-    await new Promise(r => setTimeout(r, 500));
+  let games = [];
+  try {
+    const codes = [...new Set(fixtures.map(f => f.competitionCode))];
+    games = await new DataCollector().fetchUpcomingMatches(hours, codes);
+  } catch (error) {
+    console.log(chalk.yellow(`[Odds] ${error.message} Continuing without prices, so no bets can be recommended.`));
   }
 
-  const qualifyingPredictions = allPredictions
-    .filter(p => p.confidence > 75)
-    .sort((a, b) => b.confidence - a.confidence);
+  const model = new SoccerModel();
+  const edges = new EdgeCalculator();
+  const analyst = options.ai ? new PredictiveAnalyst() : null;
+  console.log(chalk.cyan(`[System] Analyzing ${fixtures.length} matches${analyst ? ', reviewed by Claude Opus 5.6' : ''}...`));
 
-  console.log(chalk.bold.magenta(`\n🔥 TOP AI ANALYST PICKS (Confidence > 75%)`));
-  console.log(`────────────────────────────────────────────────────────────`);
-  if (qualifyingPredictions.length === 0) {
-    console.log(chalk.yellow(`No picks cleared the 75% confidence bar this run.\n`));
-  }
-  qualifyingPredictions.slice(0, 15).forEach((pred, idx) => {
-    console.log(`${idx + 1}. ${pred.selection} (${pred.gameMatchup}) [${pred.league}]`);
-    console.log(`   Predicted Score: ${pred.scoreline} | Confidence: ${pred.confidence}%`);
-    console.log(`   Rationale: ${chalk.gray(pred.rationale)}\n`);
-  });
-
-  const slips = parlayEngine.buildParlays(allPredictions, legTargets);
-
-  console.log(chalk.bold.cyan(`\n🎟️ RECOMMENDED ${mode === 'week' ? 'WEEKLY SLIP' : 'ACCUMULATORS'}`));
-  console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
-
-  const renderSlip = (slip) => {
-    console.log(chalk.bold(slip.name) + ` — AI Confidence: ${slip.combinedModelProb}`);
-    if (slip.status === 'Insufficient Matches') {
-      console.log(`  [No matches cleared 75% confidence to build this slip]\n`);
-      return;
+  const analyzed = await mapLimit(fixtures, CONCURRENCY, async (f) => {
+    const seasonMatches = season[f.competitionCode];
+    const matchup = `${f.homeTeam.name} vs ${f.awayTeam.name}`;
+    const game = findSameMatch(
+      { home: f.homeTeam.name, away: f.awayTeam.name, kickoff: f.utcDate },
+      games.filter(g => g.code === f.competitionCode)
+    );
+    const { market, base } = baseline(model, f, seasonMatches, game);
+    if (!base) {
+      console.log(chalk.gray(` · ${matchup}: skipped, no price and too few results`));
+      return null;
     }
-    if (slip.legCount < slip.targetLegCount) {
-      console.log(chalk.gray(`  [Only ${slip.legCount}/${slip.targetLegCount} legs cleared 75% confidence - shipping a smaller slip]`));
-    }
-    slip.legs.forEach((leg, i) => {
-      console.log(`  ${i + 1}. ${leg.selection} (${leg.gameMatchup}) [Confidence: ${leg.confidence}%]`);
+
+    const usesMarket = Boolean(market);
+    const review = analyst && await analyst.analyzeMatch({
+      id: f.id,
+      matchup,
+      competition: f.competitionName,
+      kickoff: f.utcDate,
+      form: `${f.homeTeam.name}: ${collector.recentForm(seasonMatches, f.homeTeam.id)}. ${f.awayTeam.name}: ${collector.recentForm(seasonMatches, f.awayTeam.id)}`,
+      lambdas: base,
+      usesMarket
     });
-    console.log(`  Rec. Stake: ${chalk.green(slip.recommendedStake)} \n`);
-  };
+    const final = review
+      ? { home: base.home * (1 + review.homeGoalsAdjPct / 100), away: base.away * (1 + review.awayGoalsAdjPct / 100) }
+      : base;
 
-  slips.forEach(renderSlip);
+    const o = game?.targetOdds;
+    const before = model.evaluate(base, o);
+    const probs = model.evaluate(final, o);
+    console.log(` ${chalk.green('✓')} ${matchup}${review ? '' : chalk.gray(' (no AI review)')}`);
 
-  const allSorted = [...allPredictions].sort((a, b) => b.confidence - a.confidence);
-  console.log(chalk.bold.blue(`\n📋 ALL ${allSorted.length} GAMES ANALYZED THIS ${mode === 'week' ? 'WEEK' : 'PERIOD'} (every bet, any confidence)`));
-  console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
-  allSorted.forEach((pred, idx) => {
-    const flag = pred.confidence > 75 ? chalk.green('✓') : chalk.gray('·');
-    console.log(`${flag} ${idx + 1}. ${pred.selection} (${pred.gameMatchup}) [${pred.league}] — ${pred.confidence}% | Score: ${pred.scoreline}`);
+    const goals = o?.totals?.point === 2.5 ? o.totals : null;
+    const [likely] = [
+      { selection: 'Home Win', prob: probs.h2h.home, decimalOdds: o?.h2h?.home },
+      { selection: 'Draw', prob: probs.h2h.draw, decimalOdds: o?.h2h?.draw },
+      { selection: 'Away Win', prob: probs.h2h.away, decimalOdds: o?.h2h?.away },
+      { selection: 'Over 2.5', prob: probs.totals.over, decimalOdds: goals?.over },
+      { selection: 'Under 2.5', prob: probs.totals.under, decimalOdds: goals?.under }
+    ].sort((a, b) => b.prob - a.prob);
+
+    const shared = {
+      gameId: f.id,
+      gameMatchup: matchup,
+      league: f.competitionName,
+      code: f.competitionCode,
+      kickoff: f.utcDate,
+      scoreline: probs.scoreline,
+      rationale: review
+        ? [review.rationale, ...review.keyNews.map(n => `• ${n}`)].join('\n')
+        : 'Model numbers only; team news was not checked.'
+    };
+    return {
+      shared, before, probs,
+      likely: { ...shared, ...likely, ev: likely.decimalOdds ? likely.prob * likely.decimalOdds - 1 : null },
+      // A bet needs both a sharp price to compare against and a team-news check.
+      bets: review && usesMarket
+        ? edges.findEdges(game, probs, model.evaluate(market, o)).map(b => ({ ...shared, ...b, oddsId: game.oddsId, oddsLeague: ODDS_LEAGUES[f.competitionCode] }))
+        : []
+    };
   });
 
-  // Generate HTML Dashboard
-  const htmlReporter = new HtmlReporter();
-  const dashboardPath = htmlReporter.generateDashboard(qualifyingPredictions, slips, allSorted);
-  console.log(chalk.bold.yellow(`\n📊 HTML Dashboard Generated:`));
-  console.log(`   file:///${dashboardPath.replace(/\\/g, '/')}\n`);
+  const done = analyzed.filter(Boolean);
+  // Bets on the same match are correlated, so keep only the best one per match.
+  const bets = done.map(d => d.bets[0]).filter(Boolean).sort((a, b) => b.ev - a.ev);
+  const all = done.map(d => d.likely).sort((a, b) => b.prob - a.prob);
+  const slips = new ParlayEngine().buildParlays(bets, options.week ? [30] : [5, 7, 9]);
+
+  if (analyst) {
+    tracker.logBets(bets);
+    tracker.logForecasts(done);
+  }
+
+  console.log(chalk.bold.magenta('\n🔥 VALUE BETS (1xBet price beats our probability)'));
+  if (bets.length === 0) console.log(chalk.yellow(analyst ? 'None. No bet is the right bet when nothing is mispriced.' : 'Not checked: bets need the Claude team-news review.'));
+  bets.forEach((b, i) => {
+    console.log(`${i + 1}. ${chalk.bold(b.selection)} @ ${b.decimalOdds}  ${b.gameMatchup} [${b.league}]`);
+    console.log(`   Our chance ${pct(b.prob)} | Edge ${chalk.green('+' + pct(b.ev, 1))} | Stake ${stakeText(b.stakePct)}`);
+    console.log(chalk.gray(`   ${b.rationale.split('\n')[0]}`));
+  });
+
+  if (slips.length) console.log(chalk.bold.cyan('\n🎟️  ACCUMULATORS'));
+  slips.forEach(s => {
+    console.log(`${chalk.bold(s.name)} @ ${s.marketDecimalOdds} | ${s.description} Stake ${s.recommendedStake}`);
+    s.legs.forEach((l, i) => console.log(`  ${i + 1}. ${l.selection} @ ${l.decimalOdds} (${l.gameMatchup})`));
+  });
+
+  console.log(chalk.bold.blue('\n📋 ALL MATCHES (most likely outcome, not a bet)'));
+  all.forEach(p => {
+    const price = p.decimalOdds ? `@ ${p.decimalOdds}, edge ${pct(p.ev, 1)}` : 'no price';
+    console.log(` ${pct(p.prob).padStart(4)} ${p.selection.padEnd(9)} ${p.gameMatchup} [${p.league}] ${chalk.gray(`${price}, likely ${p.scoreline}`)}`);
+  });
+
+  const file = new HtmlReporter().generateDashboard(bets, slips, all);
+  console.log(chalk.bold.yellow(`\n📊 Dashboard: file:///${file.replace(/\\/g, '/')}\n`));
 }
 
 main().catch(err => {
-  console.error(chalk.red(`Fatal Error: ${err.message}`));
+  console.error(chalk.red(`\nStopped: ${err.message}`));
+  process.exit(1);
 });
