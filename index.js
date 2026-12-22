@@ -13,7 +13,6 @@ import { HtmlReporter } from './src/htmlReporter.js';
 import { findSameMatch } from './src/teamMatch.js';
 
 const CONCURRENCY = 4;
-const MARKET_WEIGHT = 0.8; // Pinnacle's price is a stronger forecast than season results, so it leads the blend
 
 const program = new Command();
 program
@@ -49,15 +48,16 @@ async function mapLimit(items, limit, fn) {
   return results;
 }
 
-/** Expected goals from Pinnacle alone, and blended with season results. */
+/**
+ * Expected goals from Pinnacle's prices, or from season results when there are none.
+ * Never blended: over 5,492 past matches, mixing in season results made forecasts worse (see tune.js).
+ */
 function baseline(model, fixture, seasonMatches, game) {
-  const own = model.lambdasFromResults(seasonMatches, fixture.homeTeam.id, fixture.awayTeam.id, fixture.utcDate);
-  if (!game?.pinnacleTrueProbs?.h2h) return { market: null, base: own };
-  const { lambdaH, lambdaA } = model.solveImpliedXG(game.pinnacleTrueProbs);
-  const market = { home: lambdaH, away: lambdaA };
-  if (!own) return { market, base: market };
-  const blend = (side) => MARKET_WEIGHT * market[side] + (1 - MARKET_WEIGHT) * own[side];
-  return { market, base: { home: blend('home'), away: blend('away') } };
+  if (game?.pinnacleTrueProbs?.h2h) {
+    const { lambdaH, lambdaA } = model.solveImpliedXG(game.pinnacleTrueProbs);
+    return { usesMarket: true, base: { home: lambdaH, away: lambdaA } };
+  }
+  return { usesMarket: false, base: model.lambdasFromResults(seasonMatches, fixture.homeTeam.id, fixture.awayTeam.id, fixture.utcDate) };
 }
 
 async function main() {
@@ -100,13 +100,12 @@ async function main() {
       { home: f.homeTeam.name, away: f.awayTeam.name, kickoff: f.utcDate },
       games.filter(g => g.code === f.competitionCode)
     );
-    const { market, base } = baseline(model, f, seasonMatches, game);
+    const { usesMarket, base } = baseline(model, f, seasonMatches, game);
     if (!base) {
       console.log(chalk.gray(` · ${matchup}: skipped, no price and too few results`));
       return null;
     }
 
-    const usesMarket = Boolean(market);
     const review = analyst && await analyst.analyzeMatch({
       id: f.id,
       matchup,
@@ -150,7 +149,7 @@ async function main() {
       likely: { ...shared, ...likely, ev: likely.decimalOdds ? likely.prob * likely.decimalOdds - 1 : null },
       // A bet needs both a sharp price to compare against and a team-news check.
       bets: review && usesMarket
-        ? edges.findEdges(game, probs, model.evaluate(market, o)).map(b => ({ ...shared, ...b, oddsId: game.oddsId, oddsLeague: ODDS_LEAGUES[f.competitionCode] }))
+        ? edges.findEdges(game, probs, before).map(b => ({ ...shared, ...b, oddsId: game.oddsId, oddsLeague: ODDS_LEAGUES[f.competitionCode] }))
         : []
     };
   });

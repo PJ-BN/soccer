@@ -35,7 +35,8 @@ test('no bet when Pinnacle disagrees, or its goals line is missing', () => {
   const over = (p) => ({ line: { over: p, under: 1 - p } });
   const game = { targetOdds: { totals: { point: 2.5, over: 2, under: 1.8 } }, pinnacleTrueProbs: { totals: {} } };
   assert.equal(e.findEdges(game, over(0.55), over(0.52)).length, 1);
-  assert.equal(e.findEdges(game, over(0.55), over(0.49)).length, 0);
+  assert.equal(e.findEdges(game, over(0.55), over(0.51)).length, 0); // Claude alone cannot create a bet
+  assert.equal(e.findEdges(game, over(0.5), over(0.52)).length, 0); // but it can rule one out
   assert.equal(e.findEdges({ ...game, pinnacleTrueProbs: {} }, over(0.55), over(0.52)).length, 0);
 });
 

@@ -91,10 +91,12 @@ export class SoccerModel {
     const maxGoals = 9;
     const scoreMatrix = Array(maxGoals + 1).fill(0).map(() => Array(maxGoals + 1).fill(0));
     const rho = -0.05; // Dixon-Coles
+    const homeP = scoreMatrix.map((_, k) => this.poisson(k, lambdaH));
+    const awayP = scoreMatrix.map((_, k) => this.poisson(k, lambdaA));
     
     for (let i = 0; i <= maxGoals; i++) {
       for (let j = 0; j <= maxGoals; j++) {
-        let prob = this.poisson(i, lambdaH) * this.poisson(j, lambdaA);
+        let prob = homeP[i] * awayP[j];
         
         if (i === 0 && j === 0) prob *= (1 - (lambdaH * lambdaA * rho));
         else if (i === 0 && j === 1) prob *= (1 + (lambdaH * rho));

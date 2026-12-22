@@ -7,14 +7,14 @@ const MAX_STAKE_PCT = 2;     // of bankroll
 export class EdgeCalculator {
   /**
    * Bets whose 1xBet price beats our probability, best first. `marketProbs` comes from Pinnacle alone:
-   * a bet must beat that too, otherwise the "edge" is only our model disagreeing with a sharper one.
+   * the full edge must exist there too, so Claude's news review can rule a bet out but never create one.
    */
   findEdges(game, probs, marketProbs) {
     const odds = game.targetOdds;
     if (!odds) return [];
     const bets = [];
     const add = (type, selection, price, prob, marketProb) => {
-      if (!(marketProb * price > 1)) return;
+      if (!(marketProb * price - 1 >= MIN_EV)) return;
       const bet = this.evaluateBet(price, prob);
       if (bet) bets.push({ type, selection, ...bet });
     };
